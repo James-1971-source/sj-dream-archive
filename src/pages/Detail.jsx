@@ -1,9 +1,45 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Play, SkipBack, SkipForward, Repeat, Shuffle, Heart, Eye, User, MoreHorizontal, Loader2, Share2, Bell, Trash2, ShieldCheck, Edit2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { getThumbnailUrl, getYoutubeVideoId } from '../utils/mediaUtils';
 import './Detail.css';
+
+const VISITOR_ID_KEY = 'sj_visitor_id';
+
+const getOrCreateVisitorId = () => {
+  try {
+    let visitorId = localStorage.getItem(VISITOR_ID_KEY);
+    if (!visitorId) {
+      visitorId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `v_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+      localStorage.setItem(VISITOR_ID_KEY, visitorId);
+    }
+    return visitorId;
+  } catch {
+    return null;
+  }
+};
+
+const getStoredIdList = (storageKey) => {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveStoredIdList = (storageKey, list) => {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(list));
+  } catch {
+    // 저장소 접근 불가 환경 무시
+  }
+};
 
 const Detail = () => {
   const { id } = useParams();
@@ -17,33 +53,37 @@ const Detail = () => {
   const [currentUser, setCurrentUser] = useState(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [hasLiked, setHasLiked] = useState(false);
+  const [liking, setLiking] = useState(false);
   const [hasFollowed, setHasFollowed] = useState(false);
   const [followerCount, setFollowerCount] = useState(0);
+  const recordedViewIdRef = useRef(null);
 
   useEffect(() => {
+    setHasLiked(false);
     fetchWorkDetail();
     fetchComments();
-    checkUserRole();
   }, [id]);
-
-  const checkUserRole = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user) {
-      setCurrentUser(user);
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', user.id)
-        .single();
-      if (profile) {
-        setIsAdmin(profile.role === 'ADMIN');
-      }
-    }
-  };
 
   const fetchWorkDetail = async () => {
     try {
       setLoading(true);
+
+      // 1. 현재 로그인 사용자 정보 먼저 확인 (작성자 본인 조회수 제외 및 좋아요 상태 복구에 필요)
+      const { data: { user } } = await supabase.auth.getUser();
+      setCurrentUser(user || null);
+
+      if (user) {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('role')
+          .eq('id', user.id)
+          .single();
+        setIsAdmin(profile?.role === 'ADMIN');
+      } else {
+        setIsAdmin(false);
+      }
+
+      // 2. 작품 상세 정보 조회
       const { data, error } = await supabase
         .from('works')
         .select(`
@@ -67,11 +107,71 @@ const Detail = () => {
           .limit(2);
         setOtherWorks(others || []);
       }
-      
-      // 조회수 증가
-      await supabase.from('works').update({ views: (data.views || 0) + 1 }).eq('id', id);
 
-      // (임시처리) 로컬에 저장된 팔로워 수나 좋아요 여부를 상태로 복구
+      // 3. 로그인 사용자의 기존 좋아요 여부 복구 (DB 우선, 미적용 시 localStorage 폴백)
+      if (user) {
+        const localLikeKey = `sj_liked_works_${user.id}`;
+        const { data: likeRow, error: likeCheckError } = await supabase
+          .from('work_likes')
+          .select('id')
+          .eq('work_id', id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+
+        if (!likeCheckError) {
+          const likedInDb = Boolean(likeRow);
+          setHasLiked(likedInDb);
+          const localLiked = getStoredIdList(localLikeKey);
+          const synced = likedInDb
+            ? Array.from(new Set([...localLiked, id]))
+            : localLiked.filter((workId) => workId !== id);
+          saveStoredIdList(localLikeKey, synced);
+        } else {
+          // work_likes 테이블 미생성 시 localStorage 폴백
+          const localLiked = getStoredIdList(localLikeKey);
+          setHasLiked(localLiked.includes(id));
+        }
+      } else {
+        setHasLiked(false);
+      }
+
+      // 4. 조회수 기록 (작성자 본인 제외 + 동일 사용자/방문자 1회만 카운트)
+      const isAuthor = Boolean(user && data.author_id && user.id === data.author_id);
+      if (!isAuthor && recordedViewIdRef.current !== id) {
+        recordedViewIdRef.current = id;
+        const visitorId = getOrCreateVisitorId();
+        const localViewKey = `sj_viewed_works_${user ? user.id : 'guest'}`;
+
+        const { data: updatedViews, error: rpcError } = await supabase.rpc('record_work_view', {
+          p_work_id: id,
+          p_visitor_id: visitorId,
+        });
+
+        if (!rpcError && typeof updatedViews === 'number') {
+          setWork((prev) => (prev ? { ...prev, views: updatedViews } : prev));
+          const viewedList = getStoredIdList(localViewKey);
+          if (!viewedList.includes(id)) {
+            saveStoredIdList(localViewKey, [...viewedList, id]);
+          }
+        } else {
+          // record_work_view RPC 미생성 시 localStorage 기반 중복 방지 폴백
+          const viewedList = getStoredIdList(localViewKey);
+          if (!viewedList.includes(id)) {
+            const nextViews = (data.views || 0) + 1;
+            const { error: updateViewError } = await supabase
+              .from('works')
+              .update({ views: nextViews })
+              .eq('id', id);
+
+            if (!updateViewError) {
+              saveStoredIdList(localViewKey, [...viewedList, id]);
+              setWork((prev) => (prev ? { ...prev, views: nextViews } : prev));
+            }
+          }
+        }
+      }
+
+      // (임시처리) 로컬에 저장된 팔로워 수 복구
       if (data.author_id) {
         const localFollows = JSON.parse(localStorage.getItem('follows_db') || '{}');
         setFollowerCount(localFollows[data.author_id] || data.profiles.followers || 0);
@@ -131,24 +231,57 @@ const Detail = () => {
       return;
     }
 
-    if (hasLiked) {
-      alert('이미 응원(좋아요)을 누르셨습니다.');
-      return;
-    }
+    if (liking || !work) return;
+
+    const localLikeKey = `sj_liked_works_${currentUser.id}`;
 
     try {
-      const newLikes = (work.likes || 0) + 1;
-      setWork({ ...work, likes: newLikes });
-      setHasLiked(true);
+      setLiking(true);
 
-      const { error } = await supabase
+      // DB RPC(toggle_work_like) 우선 호출: 1인 1회 제한 및 유튜브식 토글
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('toggle_work_like', {
+        p_work_id: id,
+      });
+
+      if (!rpcError && rpcResult && typeof rpcResult.likes === 'number') {
+        const nextLiked = Boolean(rpcResult.liked);
+        setHasLiked(nextLiked);
+        setWork((prev) => (prev ? { ...prev, likes: rpcResult.likes } : prev));
+
+        const localLiked = getStoredIdList(localLikeKey);
+        const synced = nextLiked
+          ? Array.from(new Set([...localLiked, id]))
+          : localLiked.filter((workId) => workId !== id);
+        saveStoredIdList(localLikeKey, synced);
+        return;
+      }
+
+      // toggle_work_like RPC 미생성 시 localStorage 기반 중복 방지 토글 폴백
+      const localLiked = getStoredIdList(localLikeKey);
+      const alreadyLiked = hasLiked || localLiked.includes(id);
+      const nextLiked = !alreadyLiked;
+      const newLikes = nextLiked
+        ? (work.likes || 0) + 1
+        : Math.max((work.likes || 0) - 1, 0);
+
+      const { error: updateError } = await supabase
         .from('works')
         .update({ likes: newLikes })
         .eq('id', id);
 
-      if (error) throw error;
+      if (updateError) throw updateError;
+
+      setWork((prev) => (prev ? { ...prev, likes: newLikes } : prev));
+      setHasLiked(nextLiked);
+
+      const nextList = nextLiked
+        ? Array.from(new Set([...localLiked, id]))
+        : localLiked.filter((workId) => workId !== id);
+      saveStoredIdList(localLikeKey, nextList);
     } catch (error) {
-       console.error("Like failed:", error);
+      console.error("Like failed:", error);
+    } finally {
+      setLiking(false);
     }
   };
 
@@ -366,10 +499,15 @@ const Detail = () => {
             <div 
               className="stat-item" 
               onClick={handleLike} 
-              style={{ cursor: 'pointer', color: hasLiked ? '#FF4D4D' : 'var(--text-muted)' }}
-              title="좋아요 (응원하기)"
+              style={{ cursor: liking ? 'wait' : 'pointer', color: hasLiked ? '#FF4D4D' : 'var(--text-muted)' }}
+              title={hasLiked ? "좋아요 취소" : "좋아요 (응원하기)"}
             >
-              <Heart size={20} className={hasLiked ? "heart-icon" : ""} /> {work.likes || 0}
+              <Heart
+                size={20}
+                className={hasLiked ? "heart-icon" : ""}
+                fill={hasLiked ? "#FF4D4D" : "none"}
+                color={hasLiked ? "#FF4D4D" : "currentColor"}
+              /> {work.likes || 0}
             </div>
             <div className="stat-item"><Eye size={20} /> {work.views || 0}</div>
           </div>
