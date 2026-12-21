@@ -66,6 +66,11 @@ const Login = () => {
                 required 
               />
             </div>
+            <div className="auth-forgot-row">
+              <Link to="/forgot-password" className="auth-forgot-link">
+                비밀번호를 잊으셨나요?
+              </Link>
+            </div>
           </div>
 
           <button type="submit" className="auth-submit-btn" disabled={loading}>
