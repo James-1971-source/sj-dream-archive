@@ -52,7 +52,7 @@ export default function EventPopup() {
         <div style={styles.posterWrapper}>
           <img
             src={challengePoster}
-            alt="2026 제2회 S&J드림스타챌린지 - 드림 스타 챌린지 (2026. 12. 07 ~ 12. 20) 사단법인 S&J희망나눔"
+            alt="2026 제2회 S&J드림스타챌린지 - 드림 스타 챌린지 (2026. 12. 07 ~ 12. 31) 사단법인 S&J희망나눔"
             style={styles.posterImage}
           />
         </div>
